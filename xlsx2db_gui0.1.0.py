@@ -1,6 +1,6 @@
 # -*- coding: utf-8 -*-
 """
-xlsx2db_gui —— 台账 xlsx 与 SQLite 双向同步工具 (PySide6)
+xlsx2db —— 台账 xlsx 与 SQLite 双向同步工具 (PySide6)  v0.1.0
 
 功能模块
   1) 新建：选一个 xlsx -> 以文件名命名 .db -> 每个 sheet 建一张表
@@ -9,11 +9,13 @@ xlsx2db_gui —— 台账 xlsx 与 SQLite 双向同步工具 (PySide6)
             -> 有新 sheet 询问是否建表 / 有 sheet 新字段询问是否加列
             -> 两者任一选“否”即中止；全部“是”或无新增则继续
             -> 逐页按整行指纹做增量导入（已存在自动跳过）
+  3) 导出：指定 .db 与输出 xlsx -> 每张表导出为一个 sheet
+            -> 表头用列名，系统字段（__rowid / __digest / __src）默认不导出
 
 配置可保存为 YAML，下次一键载入。
 
 依赖：pip install PySide6 openpyxl PyYAML
-运行：python xlsx2db_gui.py
+运行：python xlsx2db.py
 """
 
 from __future__ import annotations
@@ -27,7 +29,7 @@ import sqlite3
 import datetime as dt
 from typing import Any, Dict, List, Optional, Tuple
 
-from openpyxl import load_workbook
+from openpyxl import load_workbook, Workbook
 
 try:
     import yaml
@@ -42,11 +44,16 @@ from PySide6.QtWidgets import (
     QTableWidget, QTableWidgetItem, QAbstractItemView,
 )
 
-APP_TITLE = "台账同步 · xlsx → SQLite"
+APP_NAME = "xlsx2db"
+APP_VERSION = "0.1.0"
+APP_TITLE = f"台账同步 · {APP_NAME} v{APP_VERSION}  (xlsx ⇄ SQLite)"
 CONFIG_PATH = os.path.join(os.path.dirname(os.path.abspath(__file__)), "config.yaml")
 
 DATE_HINTS = ("日期", "时间", "date", "time", "dt", "日")
 NULLS = {"", "none", "null", "nan", "nat", "n/a", "na", "-", "—", "/", "无"}
+
+# 系统字段：导入时由工具写入，导出回 xlsx 时默认剔除，保持台账干净。
+SYS_COLUMNS = ("__rowid", "__digest", "__src")
 
 # SQLite 关键字（保留字）：作列名时补一个下划线，避免语法冲突。
 # 借鉴 planilha2sql 的处理思路，只挑最常见的一批，够台账场景用。
@@ -763,6 +770,160 @@ class ImportTab(QWidget):
 
 
 # ----------------------------------------------------------------------------
+# 导出模块
+# ----------------------------------------------------------------------------
+class ExportTab(QWidget):
+    def __init__(self):
+        super().__init__()
+        self.worker: Optional[Worker] = None
+        self._build()
+
+    def _build(self) -> None:
+        box = QGroupBox("③ 导出数据库（db → xlsx）")
+        form = QFormLayout(box)
+
+        r1 = QHBoxLayout()
+        self.ed_db = QLineEdit()
+        b1 = QPushButton("选择 db…")
+        b1.clicked.connect(self.pick_db)
+        r1.addWidget(self.ed_db, 1)
+        r1.addWidget(b1)
+        form.addRow("SQLite 库", r1)
+
+        r2 = QHBoxLayout()
+        self.ed_xlsx = QLineEdit()
+        b2 = QPushButton("保存为 xlsx…")
+        b2.clicked.connect(self.pick_xlsx)
+        r2.addWidget(self.ed_xlsx, 1)
+        r2.addWidget(b2)
+        form.addRow("Excel 文件", r2)
+
+        self.cb_sys = QCheckBox("导出系统字段（__rowid / __digest / __src）")
+        self.cb_sys.setChecked(False)
+        form.addRow("系统字段", self.cb_sys)
+
+        self.cb_overwrite = QCheckBox("若 xlsx 已存在则覆盖")
+        self.cb_overwrite.setChecked(True)
+        form.addRow("", self.cb_overwrite)
+
+        self.lbl_tables = QLabel("（选中 db 后显示）")
+        form.addRow("表 → 页", self.lbl_tables)
+
+        self.btn_run = QPushButton("开始导出")
+        self.btn_run.clicked.connect(self.run)
+        form.addRow("", self.btn_run)
+
+        self.prog = QProgressBar()
+        self.prog.setValue(0)
+        form.addRow("进度", self.prog)
+
+        self.logv = QPlainTextEdit()
+        self.logv.setReadOnly(True)
+        self.logv.setMaximumBlockCount(500)
+
+        lay = QVBoxLayout(self)
+        lay.addWidget(box)
+        lay.addWidget(QLabel("运行日志"))
+        lay.addWidget(self.logv, 1)
+
+    # ---- 交互 ----
+    def pick_db(self) -> None:
+        p, _ = QFileDialog.getOpenFileName(self, "选择 SQLite 库", "", "SQLite (*.db *.sqlite)")
+        if not p:
+            return
+        self.ed_db.setText(p)
+        if not self.ed_xlsx.text().strip():
+            self.ed_xlsx.setText(os.path.splitext(p)[0] + "_导出.xlsx")
+        try:
+            db = DB(p)
+            tables = db.tables()
+            db.close()
+            self.lbl_tables.setText("  |  ".join(f"{t} → {t}" for t in tables) or "（空库）")
+        except Exception as e:
+            QMessageBox.warning(self, "读取失败", str(e))
+
+    def pick_xlsx(self) -> None:
+        p, _ = QFileDialog.getSaveFileName(self, "保存 Excel", "", "Excel (*.xlsx)")
+        if p:
+            self.ed_xlsx.setText(p)
+
+    def log(self, msg: str) -> None:
+        self.logv.appendPlainText(f"[{dt.datetime.now():%H:%M:%S}] {msg}")
+
+    # ---- 执行 ----
+    def run(self) -> None:
+        dbp, xlsx = self.ed_db.text().strip(), self.ed_xlsx.text().strip()
+        if not dbp or not os.path.exists(dbp):
+            QMessageBox.information(self, "提示", "请先选择有效的 db 文件")
+            return
+        if not xlsx:
+            QMessageBox.information(self, "提示", "请指定输出的 xlsx 文件")
+            return
+        if os.path.exists(xlsx) and not self.cb_overwrite.isChecked():
+            QMessageBox.information(self, "提示", "xlsx 已存在且未勾选覆盖，已取消")
+            return
+        self.btn_run.setEnabled(False)
+        self.worker = Worker(self._do, dbp, xlsx, self.cb_sys.isChecked())
+        self.worker.log.connect(self.log)
+        self.worker.done.connect(self._ok)
+        self.worker.failed.connect(self._err)
+        self.worker.start()
+
+    def _do(self, emit, dbp, xlsx, with_sys) -> Dict[str, Any]:
+        db = DB(dbp)
+        tables = db.tables()
+        wb = Workbook()
+        wb.remove(wb.active)  # 去掉默认空 Sheet
+        summary: Dict[str, int] = {}
+        total = max(len(tables), 1)
+        for i, t in enumerate(tables, 1):
+            cols = db.columns(t)
+            if not with_sys:
+                cols = [c for c in cols if c not in SYS_COLUMNS]
+            cur = db.conn.execute(f'SELECT * FROM "{t}"')  # noqa: S608
+            rows = cur.fetchall()
+            # sheet 名合法化：Excel 不允许 : \ / ? * [ ]，长度 ≤ 31
+            sheet_name = re.sub(r"[:\\/\?\*\[\]]", "_", str(t))[:31] or "sheet"
+            ws = wb.create_sheet(title=sheet_name)
+            ws.append(cols)
+            for r in rows:
+                # 按 cols 顺序取值；值可能是系统字段，with_sys 时才保留
+                row_vals = []
+                for c in cols:
+                    idx = db.columns(t).index(c)
+                    v = r[idx]
+                    row_vals.append(_xl_value(v))
+                ws.append(row_vals)
+            summary[sheet_name] = len(rows)
+            emit(f"导出表 {t} → 页「{sheet_name}」：字段 {len(cols)} 个，{len(rows)} 行")
+        wb.save(xlsx)
+        db.close()
+        return {"xlsx": xlsx, "summary": summary, "total": total}
+
+    def _ok(self, res: Dict[str, Any]) -> None:
+        self.btn_run.setEnabled(True)
+        self.prog.setValue(100)
+        self.log(f"完成：导出到 {res['xlsx']}，共 {len(res['summary'])} 个表")
+        QMessageBox.information(self, "完成", "导出完成，可直接打开 xlsx 查看。")
+
+    def _err(self, msg: str) -> None:
+        self.btn_run.setEnabled(True)
+        self.log("失败：" + msg)
+        QMessageBox.critical(self, "失败", msg)
+
+
+def _xl_value(v: Any) -> Any:
+    """把 SQLite 取出的值转成 openpyxl 能安全写入的类型。"""
+    if v is None:
+        return None
+    if isinstance(v, (dt.datetime, dt.date)):
+        return v.strftime("%Y-%m-%d")
+    if isinstance(v, (bytes, bytearray)):
+        return v.hex()
+    return v
+
+
+# ----------------------------------------------------------------------------
 # 主窗口
 # ----------------------------------------------------------------------------
 class MainWindow(QMainWindow):
@@ -773,8 +934,10 @@ class MainWindow(QMainWindow):
         tabs = QTabWidget()
         self.create_tab = CreateTab()
         self.import_tab = ImportTab()
+        self.export_tab = ExportTab()
         tabs.addTab(self.create_tab, "新建")
         tabs.addTab(self.import_tab, "导入")
+        tabs.addTab(self.export_tab, "导出")
         self.setCentralWidget(tabs)
         self._build_menu()
 
@@ -782,8 +945,17 @@ class MainWindow(QMainWindow):
         m = self.menuBar().addMenu("配置")
         act_save = m.addAction("保存配置为 YAML")
         act_load = m.addAction("载入配置 YAML")
+        act_about = m.addAction("关于")
         act_save.triggered.connect(self.save_cfg)
         act_load.triggered.connect(self.load_cfg)
+        act_about.triggered.connect(self.about)
+
+    def about(self) -> None:
+        QMessageBox.information(
+            self, "关于",
+            f"{APP_NAME}  v{APP_VERSION}\n\n台账 xlsx 与 SQLite 双向同步工具。"
+            "\n新建 / 导入 / 导出，三合一。",
+        )
 
     def _collect(self) -> Dict[str, Any]:
         return {
@@ -798,6 +970,11 @@ class MainWindow(QMainWindow):
                 "db": self.import_tab.ed_db.text().strip(),
                 "header_row": self.import_tab.sp_header.value(),
                 "auto_date": self.import_tab.cb_date.isChecked(),
+            },
+            "export": {
+                "db": self.export_tab.ed_db.text().strip(),
+                "xlsx": self.export_tab.ed_xlsx.text().strip(),
+                "with_sys": self.export_tab.cb_sys.isChecked(),
             },
         }
 
@@ -830,7 +1007,11 @@ class MainWindow(QMainWindow):
         self.import_tab.ed_xlsx.setText(i.get("xlsx", ""))
         self.import_tab.ed_db.setText(i.get("db", ""))
         self.import_tab.sp_header.setValue(int(i.get("header_row", 1)))
-        self.import_tab.cb_date.setChecked(bool(i.get("auto_date", True)))
+        self.import_tab.cb_date.setChecked(bool(c.get("auto_date", True)))
+        e = cfg.get("export", {})
+        self.export_tab.ed_db.setText(e.get("db", ""))
+        self.export_tab.ed_xlsx.setText(e.get("xlsx", ""))
+        self.export_tab.cb_sys.setChecked(bool(e.get("with_sys", False)))
         self.statusBar().showMessage(f"已载入 {p}", 4000)
 
 
