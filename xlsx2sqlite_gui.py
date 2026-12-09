@@ -48,19 +48,65 @@ CONFIG_PATH = os.path.join(os.path.dirname(os.path.abspath(__file__)), "config.y
 DATE_HINTS = ("日期", "时间", "date", "time", "dt", "日")
 NULLS = {"", "none", "null", "nan", "nat", "n/a", "na", "-", "—", "/", "无"}
 
+# SQLite 关键字（保留字）：作列名时补一个下划线，避免语法冲突。
+# 借鉴 planilha2sql 的处理思路，只挑最常见的一批，够台账场景用。
+SQL_RESERVED = {
+    "abort", "action", "add", "after", "all", "alter", "analyze", "and", "as",
+    "asc", "attach", "autoincrement", "before", "begin", "between", "by",
+    "cascade", "case", "cast", "check", "collate", "column", "commit",
+    "conflict", "constraint", "create", "cross", "current", "current_date",
+    "current_time", "current_timestamp", "database", "default", "deferrable",
+    "deferred", "delete", "desc", "detach", "distinct", "drop", "each",
+    "else", "end", "escape", "except", "exclusive", "exists", "explain",
+    "fail", "for", "foreign", "from", "full", "glob", "group", "having",
+    "if", "ignore", "immediate", "in", "index", "indexed", "initially",
+    "inner", "insert", "instead", "intersect", "into", "is", "isnull",
+    "join", "key", "left", "like", "limit", "match", "natural", "not",
+    "notnull", "null", "of", "offset", "on", "or", "order", "outer",
+    "plan", "pragma", "primary", "query", "raise", "recursive", "references",
+    "regexp", "reindex", "release", "rename", "replace", "restrict",
+    "returning", "right", "rollback", "row", "savepoint", "select", "set",
+    "table", "temp", "temporary", "then", "to", "trigger", "truncate",
+    "union", "unique", "update", "using", "vacuum", "values", "view",
+    "virtual", "when", "where", "with", "without",
+}
+
 
 # ----------------------------------------------------------------------------
 # 工具函数
 # ----------------------------------------------------------------------------
-def safe_ident(name: str, fallback: str = "col") -> str:
-    """把 sheet / 表头文本变成合法的 sqlite 标识符。"""
-    s = str(name or "").strip()
+def strip_accents(s: str) -> str:
+    """去掉拉丁字母音标（Preço -> Preco），借鉴 planilha2sql。"""
+    import unicodedata
+    nfkd = unicodedata.normalize("NFKD", s)
+    return "".join(ch for ch in nfkd if not unicodedata.combining(ch))
+
+
+def safe_ident(name: str, fallback: str = "col", used: Optional[set] = None,
+               dedup: bool = True) -> str:
+    """把 sheet / 表头文本变成合法的 sqlite 标识符。
+
+    - 去音标、把非字母数字（保留中文）统一成下划线
+    - 数字开头补下划线；空值用 fallback
+    - 命中 SQL 保留字补一个下划线（amount -> amount_）
+    - used 集合内去重：重名追加 _2 / _3（借鉴 planilha2sql 的 nome / nome_2）
+    """
+    s = strip_accents(str(name or "").strip())
     s = re.sub(r"[^\w\u4e00-\u9fa5]+", "_", s).strip("_")
     if not s:
         s = fallback
     if s[0].isdigit():
         s = "_" + s
-    return s.lower()
+    s = s.lower()
+    if s in SQL_RESERVED:
+        s = s + "_"
+    if dedup and used is not None:
+        base, i = s, 2
+        while s in used:
+            s = f"{base}_{i}"
+            i += 1
+        used.add(s)
+    return s
 
 
 def uniq(seq: List[str]) -> List[str]:
@@ -70,6 +116,91 @@ def uniq(seq: List[str]) -> List[str]:
             seen.add(x)
             out.append(x)
     return out
+
+
+def _is_int_text(s: str) -> bool:
+    """纯整数且不带前导零（000123 不算，保持文本，避免丢编号前导零）。"""
+    if not re.match(r"^-?\d+$", s):
+        return False
+    body = s[1:] if s.startswith("-") else s
+    return not (len(body) > 1 and body[0] == "0")
+
+
+def _is_num_text(s: str) -> bool:
+    """整数或小数；兼容 12.5 与 12,5（巴西/欧式小数点，借鉴 planilha2sql）。"""
+    if re.match(r"^-?0\d", s):     # 000123 这类编号保持文本
+        return False
+    t = s.replace(",", ".") if re.match(r"^-?\d+,\d+$", s) else s
+    try:
+        float(t)
+        return True
+    except ValueError:
+        return False
+
+
+def infer_col_type(values: List[Any], is_date: bool) -> str:
+    """按列“数据内容”推断列类型：INTEGER / REAL / TEXT。
+
+    - 日期列一律 TEXT（存 YYYY-MM-DD），这是 SQLite 官方推荐，也是本工具相对
+      planilha2sql 的增强：它不认日期，这里认。
+    - 全为无前导零整数 -> INTEGER；全为数值（含小数）-> REAL；否则 TEXT。
+    - 空单元格不参与判定。
+    """
+    if is_date:
+        return "TEXT"
+    seen_any = False
+    all_int = True
+    all_num = True
+    for v in values:
+        cv = clean_val(v)
+        if cv is None:
+            continue
+        if isinstance(cv, bool):
+            all_int = all_num = False
+            seen_any = True
+            break
+        if isinstance(cv, int):
+            seen_any = True
+            continue
+        if isinstance(cv, float):
+            all_int = False
+            seen_any = True
+            continue
+        # 字符串
+        s = str(cv).strip()
+        if not _is_int_text(s):
+            all_int = False
+        if not _is_num_text(s):
+            all_num = False
+        seen_any = True
+    if not seen_any:
+        return "TEXT"
+    if all_int:
+        return "INTEGER"
+    if all_num:
+        return "REAL"
+    return "TEXT"
+
+
+def coerce_value(v: Any, col_type: str) -> Any:
+    """按列类型把值转成合适的 Python 类型，交给 sqlite3 绑定。"""
+    if v is None:
+        return None
+    if col_type == "INTEGER":
+        if isinstance(v, bool):
+            return None
+        if isinstance(v, (int, float)):
+            return int(v)
+        s = str(v).strip()
+        return int(float(s.replace(",", "."))) if _is_int_text(s) else None
+    if col_type == "REAL":
+        if isinstance(v, bool):
+            return None
+        if isinstance(v, (int, float)):
+            return float(v)
+        s = str(v).strip()
+        return float(s.replace(",", ".")) if _is_num_text(s) else None
+    return v
 
 
 def norm_date(v: Any) -> Optional[str]:
@@ -122,7 +253,10 @@ def row_digest(values: List[Any]) -> str:
 
 
 def read_sheet(path: str, sheet: str, header_row: int) -> Tuple[List[str], List[List[Any]]]:
-    """读取一个 sheet：header_row 为 0 基表头行号，其后全部为数据。"""
+    """读取一个 sheet：header_row 为 0 基表头行号，其后全部为数据。
+
+    表头做合法化 + 去重音 + 保留字处理 + 重名加后缀（价格, 价格_2）。
+    """
     wb = load_workbook(path, read_only=True, data_only=True)
     try:
         ws = wb[sheet]
@@ -132,15 +266,24 @@ def read_sheet(path: str, sheet: str, header_row: int) -> Tuple[List[str], List[
     if header_row >= len(rows):
         return [], []
     header_raw = rows[header_row]
+    used: set = set()
     cols: List[str] = []
     for i, h in enumerate(header_raw):
-        base = safe_ident(h, fallback=f"col{i + 1}")
-        cols.append(base if base != "col" else f"col{i + 1}")
-    cols = uniq(cols)
+        cols.append(safe_ident(h, fallback=f"col{i + 1}", used=used))
     data = [list(r) for r in rows[header_row + 1:]]
     # 丢弃全空行
     data = [r for r in data if any(clean_val(x) is not None for x in r)]
     return cols, data
+
+
+def col_types_for(cols: List[str], data: List[List[Any]], date_cols: List[str]) -> Dict[str, str]:
+    """为每一列做类型推断，返回 {列名: 类型}。"""
+    dset = set(date_cols)
+    out: Dict[str, str] = {}
+    for i, c in enumerate(cols):
+        col_vals = [r[i] for r in data if i < len(r)]
+        out[c] = infer_col_type(col_vals, c in dset)
+    return out
 
 
 def list_sheets(path: str) -> List[str]:
@@ -174,12 +317,14 @@ class DB:
         cur = self.conn.execute(f'PRAGMA table_info("{table}")')  # noqa: S608
         return [r[1] for r in cur.fetchall()]
 
-    def create_table(self, table: str, cols: List[str], date_cols: List[str]) -> None:
+    def create_table(self, table: str, cols: List[str],
+                      types: Optional[Dict[str, str]] = None) -> None:
+        types = types or {}
         defs = ['"__rowid" INTEGER PRIMARY KEY AUTOINCREMENT',
                 '"__digest" TEXT', '"__src" TEXT']
         for c in cols:
-            decl = "TEXT" if c in date_cols else ""
-            defs.append(f'"{c}" {decl}'.strip())
+            decl = types.get(c, "TEXT")
+            defs.append(f'"{c}" {decl}')
         self.conn.execute(f'DROP TABLE IF EXISTS "{table}"')
         self.conn.execute(f'CREATE TABLE "{table}" (' + ", ".join(defs) + ")")
         for c in ("__digest", "__src"):
@@ -187,9 +332,8 @@ class DB:
                               f'ON "{table}"("{c}")')
         self.conn.commit()
 
-    def add_column(self, table: str, col: str, is_date: bool) -> None:
-        decl = "TEXT" if is_date else ""
-        self.conn.execute(f'ALTER TABLE "{table}" ADD COLUMN "{col}" {decl}'.strip())
+    def add_column(self, table: str, col: str, col_type: str = "TEXT") -> None:
+        self.conn.execute(f'ALTER TABLE "{table}" ADD COLUMN "{col}" {col_type}')
         self.conn.commit()
 
     def digests(self, table: str) -> set:
@@ -197,9 +341,11 @@ class DB:
         return {r[0] for r in cur.fetchall()}
 
     def insert(self, table: str, cols: List[str], date_cols: List[str],
-               rows: List[List[Any]], src: Optional[str]) -> int:
+               rows: List[List[Any]], src: Optional[str],
+               types: Optional[Dict[str, str]] = None) -> int:
         if not rows:
             return 0
+        types = types or {}
         all_cols = ["__digest", "__src"] + cols
         placeholders = ", ".join("?" for _ in all_cols)
         sql = (f'INSERT INTO "{table}" (' +
@@ -213,6 +359,8 @@ class DB:
                 v = clean_val(r[i]) if i < len(r) else None
                 if c in dcols:
                     v = norm_date(v) or (str(v) if v is not None else None)
+                else:
+                    v = coerce_value(v, types.get(c, "TEXT"))
                 vals.append(v)
             payload.append(vals)
         self.conn.executemany(sql, payload)
@@ -230,10 +378,15 @@ def analyze(db: DB, xlsx: str, header_row: int, sheets: Optional[List[str]] = No
     plan_new_tables: List[str] = []
     plan_new_cols: Dict[str, List[str]] = {}
     plan_date_cols: Dict[str, List[str]] = {}
+    plan_types: Dict[str, Dict[str, str]] = {}
+    used_tables: set = set()  # 同批次内重名才加后缀；与库里同名页应对应同一张表
     for sh in sheets:
         cols, data = read_sheet(xlsx, sh, header_row)
-        table = safe_ident(sh, fallback="sheet")
+        table = safe_ident(sh, fallback="sheet", used=used_tables)
+        used_tables.add(table)
         dcols = [c for c in cols if auto_date and any(h in c.lower() for h in DATE_HINTS)]
+        types = col_types_for(cols, data, dcols)
+        plan_types[table] = types
         if table not in existing:
             plan_new_tables.append(table)
             plan_new_cols[table] = cols
@@ -241,18 +394,15 @@ def analyze(db: DB, xlsx: str, header_row: int, sheets: Optional[List[str]] = No
         else:
             have = db.columns(table)
             newc = [c for c in cols if c not in have and not c.startswith("__")]
-            if newc:
-                plan_new_cols[table] = newc
-                plan_date_cols[table] = [c for c in newc if c in dcols]
-            else:
-                plan_new_cols[table] = []
-                plan_date_cols[table] = []
+            plan_new_cols[table] = newc
+            plan_date_cols[table] = [c for c in newc if c in dcols]
     return {
         "sheets": sheets,
         "existing_tables": existing,
         "new_tables": plan_new_tables,
         "new_cols": plan_new_cols,
         "date_cols": plan_date_cols,
+        "types": plan_types,
     }
 
 
@@ -387,16 +537,19 @@ class CreateTab(QWidget):
         db = DB(dbp)
         sheets = list_sheets(xlsx)
         summary: Dict[str, int] = {}
+        summary_keys: set = set()
         total = max(len(sheets), 1)
         for i, sh in enumerate(sheets, 1):
-            table = safe_ident(sh, fallback="sheet")
             cols, data = read_sheet(xlsx, sh, header_row)
             if not cols:
                 emit(f"跳过空页：{sh}")
                 continue
+            table = safe_ident(sh, fallback="sheet", used=summary_keys)
+            summary_keys.add(table)
             dcols = [c for c in cols if auto_date and any(h in c.lower() for h in DATE_HINTS)]
-            db.create_table(table, cols, dcols)
-            n = db.insert(table, cols, dcols, data, os.path.basename(xlsx))
+            types = col_types_for(cols, data, dcols)
+            db.create_table(table, cols, types)
+            n = db.insert(table, cols, dcols, data, os.path.basename(xlsx), types)
             summary[table] = n
             emit(f"建表 {table}（来自「{sh}」）：字段 {len(cols)} 个，写入 {n} 行")
         db.close()
@@ -566,27 +719,32 @@ class ImportTab(QWidget):
     def _do(self, emit, xlsx, dbp, header_row, plan, auto_date) -> Dict[str, Any]:
         db = DB(dbp)
         existing = set(db.tables())
+        seen: set = set()   # 仅同批次重名加后缀；与库里同名页对应同一张表
         total_ins = 0
+        types_map = plan.get("types", {})
         for sh in plan["sheets"]:
-            table = safe_ident(sh, fallback="sheet")
+            table = safe_ident(sh, fallback="sheet", used=seen)
+            seen.add(table)
             cols, data = read_sheet(xlsx, sh, header_row)
             if not cols:
                 continue
             dcols = [c for c in cols if auto_date and any(h in c.lower() for h in DATE_HINTS)]
+            dcols += [c for c in plan.get("date_cols", {}).get(table, []) if c not in dcols]
+            types = types_map.get(table) or col_types_for(cols, data, dcols)
             if table not in existing:
-                db.create_table(table, cols, dcols)
                 existing.add(table)
+                db.create_table(table, cols, types)
                 emit(f"新建表 {table}")
             else:
                 have = db.columns(table)
                 for c in cols:
                     if c not in have and not c.startswith("__"):
-                        db.add_column(table, c, c in dcols)
+                        db.add_column(table, c, types.get(c, "TEXT"))
                         emit(f"表 {table} 新增字段 {c}")
             # 只插增量：以库里已有指纹过滤
             known = db.digests(table)
             fresh = [r for r in data if row_digest(list(r)) not in known]
-            n = db.insert(table, cols, dcols, fresh, os.path.basename(xlsx))
+            n = db.insert(table, cols, dcols, fresh, os.path.basename(xlsx), types)
             total_ins += n
             emit(f"页「{sh}」→ 表 {table}：新增 {n} 行，跳过 {len(data) - n} 行")
         db.close()
