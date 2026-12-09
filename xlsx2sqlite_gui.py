@@ -1,6 +1,6 @@
 # -*- coding: utf-8 -*-
 """
-xlsx2sqlite_gui —— 台账 xlsx 与 SQLite 双向同步工具 (PySide6)
+xlsx2db_gui —— 台账 xlsx 与 SQLite 双向同步工具 (PySide6)
 
 功能模块
   1) 新建：选一个 xlsx -> 以文件名命名 .db -> 每个 sheet 建一张表
@@ -13,7 +13,7 @@ xlsx2sqlite_gui —— 台账 xlsx 与 SQLite 双向同步工具 (PySide6)
 配置可保存为 YAML，下次一键载入。
 
 依赖：pip install PySide6 openpyxl PyYAML
-运行：python xlsx2sqlite_gui.py
+运行：python xlsx2db_gui.py
 """
 
 from __future__ import annotations
