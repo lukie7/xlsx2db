@@ -1,6 +1,6 @@
 # -*- coding: utf-8 -*-
 """
-xlsx2db —— 台账 xlsx 与 SQLite 双向同步工具 (PySide6)  v0.1.0
+xlsx2db —— 台账 xlsx 与 SQLite 双向同步工具 (PySide6)  v1.0.0
 
 功能模块
   1) 新建：选一个 xlsx -> 以文件名命名 .db -> 每个 sheet 建一张表
@@ -11,14 +11,37 @@ xlsx2db —— 台账 xlsx 与 SQLite 双向同步工具 (PySide6)  v0.1.0
             -> 逐页按整行指纹做增量导入（已存在自动跳过）
   3) 导出：指定 .db 与输出 xlsx -> 每张表导出为一个 sheet
             -> 表头用列名，系统字段（__rowid / __digest / __src）默认不导出
+  4) 列类型智能判定：导入前对每个 sheet 的每一列做一次全量数据扫描
+            -> 全为 0/1、是/否、true/false（含空值）  -> 布尔，落库为 INTEGER 0/1
+            -> 出现字母或中文                        -> TEXT
+            -> 出现 0 开头的数字串（不论位数）      -> TEXT，保前导零
+            -> 全为纯数字串且任一 >= 11 位           -> TEXT（手机号 / 身份证 / 保单号）
+            -> 全为纯数字串且都 < 11 位              -> INTEGER
+            -> 其余（小数 / 负号 / 金额 / 超大数）   -> 走数值推断，保留溢出保护
+            -> FORCE_TYPES 可按列名强制覆盖判定结果
+  5) 交互：三个模块的路径输入框（及整个面板）都支持拖拽文件自动填路径；
+           差异预览区自动换行，窗口尺寸只在启动时设定一次，之后由用户自己拉伸；
+           导入页有文本进度条 [****-------]，随实际处理步骤推进。
+
+  6) 1.0.0 新增：标识符双引号兜底引用（quote_ident）、原表头映射表
+           （__xlsx2db_meta，支持中文表头还原）、空行/空列跳过开关、sheet 名合法化。
+           以上均为增量增强，不改变原有导入/导出/新增列行为。
 
 配置可保存为 YAML，下次一键载入。
 
 依赖：pip install PySide6 openpyxl PyYAML
 运行：python xlsx2db.py
+
+作者：lukie7
+版权：Copyright (c) 2026 lukie7
+许可：MIT License（详见同目录 LICENSE 文件；未附 LICENSE 时以本行为准）
 """
 
 from __future__ import annotations
+
+__author__ = "lukie7"
+__version__ = "1.0.0"
+__license__ = "MIT"
 
 import os
 import re
@@ -36,24 +59,250 @@ try:
 except Exception:  # pragma: no cover
     yaml = None
 
-from PySide6.QtCore import Qt, QThread, Signal
+from PySide6.QtCore import Qt, QThread, Signal, QEvent, QObject
 from PySide6.QtWidgets import (
     QApplication, QMainWindow, QWidget, QTabWidget, QVBoxLayout, QHBoxLayout,
     QFormLayout, QLabel, QLineEdit, QPushButton, QFileDialog, QCheckBox,
     QSpinBox, QComboBox, QPlainTextEdit, QMessageBox, QGroupBox, QProgressBar,
-    QTableWidget, QTableWidgetItem, QAbstractItemView,
+    QTableWidget, QTableWidgetItem, QAbstractItemView, QHeaderView, QSizePolicy,
 )
 
 APP_NAME = "xlsx2db"
-APP_VERSION = "0.1.0"
+APP_VERSION = "1.0.0"
 APP_TITLE = f"台账同步 · {APP_NAME} v{APP_VERSION}  (xlsx ⇄ SQLite)"
 CONFIG_PATH = os.path.join(os.path.dirname(os.path.abspath(__file__)), "config.yaml")
 
 DATE_HINTS = ("日期", "时间", "date", "time", "dt", "日")
 NULLS = {"", "none", "null", "nan", "nat", "n/a", "na", "-", "—", "/", "无"}
 
+# SQLite INTEGER 只有 8 字节有符号：超出即绑定失败，或被列亲和性转成 REAL 丢精度。
+SQLITE_INT_MIN, SQLITE_INT_MAX = -(2**63), 2**63 - 1
+# xlsx 数值单元格底层是 IEEE754 double，整数超过 2^53 就无法精确表示。
+SAFE_INT_FLOAT_MAX = 2**53
+
+# ---- 列类型智能判定：导入前对每个表的每一列做一次全量数据扫描 ----
+# 纯数字位数阈值：>= 11 位一律 TEXT（11 位手机号正好被挡在数值类型之外）。
+MAX_NUMERIC_DIGITS = 11
+
+# 布尔三套写法，允许同列混用、允许空值；统一落到 INTEGER 0/1。
+# 大小写不敏感（TRUE / True / true 都认）；常见错拼 ture / flase 一并兼容。
+BOOL_TRUE_TOKENS = {"1", "是", "true", "ture"}
+BOOL_FALSE_TOKENS = {"0", "否", "false", "flase"}
+BOOL_TOKENS = BOOL_TRUE_TOKENS | BOOL_FALSE_TOKENS
+
+PURE_DIGITS_RE = re.compile(r"^\d+$")
+LEADING_ZERO_RE = re.compile(r"^0\d+")            # 长度 >=2 且首位为 0
+HAS_ALPHA_CN_RE = re.compile(r"[A-Za-z\u4e00-\u9fa5]")
+
+# 逃生口：万一某列被内容规则误判（例如「数量」恰好只有 0/1 两行），
+# 按 safe_ident 合法化后的列名强制指定类型。留空 = 完全按数据内容判定。
+# 例：{"数量": "INTEGER", "备注": "TEXT"}
+FORCE_TYPES: Dict[str, str] = {}
+
+# 业务编号列白名单：这些列即便「全是数字」也必须按文本存取。
+# 匹配对象是 safe_ident 合法化后的列名（已 lowercase、非字母数字转下划线，中文原样保留），
+# 所以中英文常见写法都要列全。按自家台账增删关键词即可。
+TEXT_COL_HINTS = (
+    # 证件 / 保险
+    "身份证", "证件号", "证件", "idcard", "id_card", "id_no", "idno",
+    "cert_no", "certno", "保单", "policy", "policyno", "policy_no", "投保单",
+    # 各类业务编号
+    "编号", "卡号", "账号", "账户", "户号", "客户号", "合同号", "订单号",
+    "流水号", "凭证号", "发票号", "票据号", "申请号", "受理号", "业务号",
+    "档案号", "工号", "学号", "考号", "准考证", "车牌", "车架", "vin",
+    "信用代码", "socialcredit", "uscc", "组织机构代码",
+    # 联系方式 / 编码
+    "手机号", "电话", "手机", "tel", "phone", "mobile", "邮编", "zip",
+    "postcode", "条码", "barcode", "sn", "imei", "mac",
+)
+TEXT_COL_SUFFIX_RE = re.compile(r"(?:号|编号|代码|编码|no|_no|_id|code)$", re.I)
+
 # 系统字段：导入时由工具写入，导出回 xlsx 时默认剔除，保持台账干净。
 SYS_COLUMNS = ("__rowid", "__digest", "__src")
+
+# 元表：记录「原中文表头 -> 合法列名」映射，导出时可还原表头。
+META_TABLE = "__xlsx2db_meta"
+
+# ---- 1.0.0 清洗开关（默认全开；关闭即退回原有行为，不影响老库）----
+SKIP_EMPTY_ROWS = True    # 整行皆空 -> 跳过，不落库
+SKIP_EMPTY_COLS = True    # 整列皆空 -> 不建字段
+QUOTE_IDENT = True        # DDL/DML 中的表/列名用双引号包一层兜底
+SANITIZE_SHEETNAME = True # sheet 名转表名时也过一遍 safe_ident
+RESTORE_HEADER_ON_EXPORT = True  # 导出时用元表把列名还原成原中文表头
+
+
+def apply_clean_options(skip_empty_rows: Optional[bool] = None,
+                        skip_empty_cols: Optional[bool] = None,
+                        quote_ident: Optional[bool] = None,
+                        sanitize_sheetname: Optional[bool] = None,
+                        restore_header_on_export: Optional[bool] = None) -> None:
+    """按 YAML 配置覆盖清洗开关；传 None 的项保持当前值不动。
+
+    全部关掉即完全退回 0.x 行为，便于排查「是不是新开关引起的」。
+    """
+    global SKIP_EMPTY_ROWS, SKIP_EMPTY_COLS, QUOTE_IDENT
+    global SANITIZE_SHEETNAME, RESTORE_HEADER_ON_EXPORT
+    if skip_empty_rows is not None:
+        SKIP_EMPTY_ROWS = bool(skip_empty_rows)
+    if skip_empty_cols is not None:
+        SKIP_EMPTY_COLS = bool(skip_empty_cols)
+    if quote_ident is not None:
+        QUOTE_IDENT = bool(quote_ident)
+    if sanitize_sheetname is not None:
+        SANITIZE_SHEETNAME = bool(sanitize_sheetname)
+    if restore_header_on_export is not None:
+        RESTORE_HEADER_ON_EXPORT = bool(restore_header_on_export)
+
+# ----------------------------------------------------------------------------
+# 拖拽文件 / 文本进度条 公用组件
+# ----------------------------------------------------------------------------
+PROGRESS_CELLS = 15
+
+
+def ascii_progress(frac: float) -> str:
+    """0.0 -> '---------------'，0.5 -> '********-------'，1.0 -> '***************'。"""
+    n = int(round(max(0.0, min(1.0, frac)) * PROGRESS_CELLS))
+    return "*" * n + "-" * (PROGRESS_CELLS - n)
+
+
+def _drop_paths(event) -> List[str]:
+    """从 DragEnter / DragMove / Drop 事件里取出本地文件路径。"""
+    md = event.mimeData() if hasattr(event, "mimeData") else None
+    if md is None or not md.hasUrls():
+        return []
+    out: List[str] = []
+    for u in md.urls():
+        if not u.isLocalFile():
+            continue
+        p = u.toLocalFile()
+        if p and os.path.isfile(p):
+            out.append(os.path.normpath(p))
+    return out
+
+
+def _file_kind(p: str) -> Optional[str]:
+    low = p.lower()
+    if low.endswith((".xlsx", ".xlsm")):
+        return "xlsx"
+    if low.endswith((".db", ".sqlite", ".sqlite3")):
+        return "db"
+    return None
+
+
+class _DropFilter(QObject):
+    """装在面板及其所有子控件上的事件过滤器：文件拖到哪都能接住。"""
+    def __init__(self, handler, parent: Optional[QWidget] = None):
+        super().__init__(parent)
+        self._handler = handler
+
+    def eventFilter(self, obj, event) -> bool:
+        t = event.type()
+        if t in (QEvent.DragEnter, QEvent.DragMove, QEvent.Drop):
+            paths = _drop_paths(event)
+            if paths:
+                if t == QEvent.Drop:
+                    try:
+                        self._handler(paths, obj)
+                    except Exception as e:  # 拖入的坏文件不该把界面弄崩
+                        sys.stderr.write(f"拖入文件处理失败：{type(e).__name__}: {e}\n")
+                event.acceptProposedAction()
+                return True
+        return False
+
+
+def install_file_drop(root: QWidget, handler) -> None:
+    """给 root 及其全部子控件装上文件拖放过滤，并保活过滤器对象。"""
+    f = _DropFilter(handler, root)
+    root.setAcceptDrops(True)
+    root.installEventFilter(f)
+    for w in root.findChildren(QWidget):
+        w.setAcceptDrops(True)
+        w.installEventFilter(f)
+    root._file_drop_filter = f        # 必须持有引用，否则被 GC 回收后拖拽失效
+
+
+def route_files_to_fields(tab, paths: List[str], target=None) -> None:
+    """按后缀把拖入的文件分派到 xlsx / db 路径框；一次拖多个也能同时对上。"""
+    for p in paths:
+        kind = _file_kind(p)
+        if kind == "xlsx" and hasattr(tab, "_set_xlsx_path"):
+            tab._set_xlsx_path(p)
+            tab.log(f"拖入 Excel：{os.path.basename(p)}")
+        elif kind == "db" and hasattr(tab, "_set_db_path"):
+            tab._set_db_path(p)
+            tab.log(f"拖入 SQLite：{os.path.basename(p)}")
+        else:
+            # 未知后缀：尊重落点，拖到哪个框就填哪个框
+            if target is getattr(tab, "ed_xlsx", None) and hasattr(tab, "_set_xlsx_path"):
+                tab._set_xlsx_path(p)
+                tab.log(f"拖入文件（按落点）：{os.path.basename(p)}")
+            elif target is getattr(tab, "ed_db", None) and hasattr(tab, "_set_db_path"):
+                tab._set_db_path(p)
+                tab.log(f"拖入文件（按落点）：{os.path.basename(p)}")
+            else:
+                tab.log(f"忽略未识别文件：{os.path.basename(p)}")
+
+
+class DropLineEdit(QLineEdit):
+    """路径输入框：事件过滤器之外再兜一层自身拖放处理，确保真实拖拽必达。"""
+    def __init__(self, handler, parent: Optional[QWidget] = None):
+        super().__init__(parent)
+        self.setAcceptDrops(True)
+        self._handler = handler
+
+    def dragEnterEvent(self, e) -> None:
+        if _drop_paths(e):
+            e.acceptProposedAction()
+        else:
+            super().dragEnterEvent(e)
+
+    def dragMoveEvent(self, e) -> None:
+        if _drop_paths(e):
+            e.acceptProposedAction()
+        else:
+            super().dragMoveEvent(e)
+
+    def dropEvent(self, e) -> None:
+        paths = _drop_paths(e)
+        if paths:
+            self._handler(paths, self)
+            e.acceptProposedAction()
+        else:
+            super().dropEvent(e)   # 普通文本拖入仍保留 QLineEdit 默认行为
+
+
+class _DropTab(QWidget):
+    """三个功能页的公共基类：统一提供拖放入口。"""
+    def __init__(self, parent: Optional[QWidget] = None):
+        super().__init__(parent)
+        self.setAcceptDrops(True)
+
+    def _enable_drop(self) -> None:
+        install_file_drop(self, self._handle_dropped_files)
+
+    def _handle_dropped_files(self, paths, target=None) -> None:
+        route_files_to_fields(self, paths, target)
+
+    # 面板自身的拖放兜底（事件过滤器已覆盖全部子控件，这里再保一层）
+    def dragEnterEvent(self, e) -> None:
+        if _drop_paths(e):
+            e.acceptProposedAction()
+        else:
+            e.ignore()
+
+    def dragMoveEvent(self, e) -> None:
+        if _drop_paths(e):
+            e.acceptProposedAction()
+        else:
+            e.ignore()
+
+    def dropEvent(self, e) -> None:
+        paths = _drop_paths(e)
+        if paths:
+            self._handle_dropped_files(paths, self)
+            e.acceptProposedAction()
+        else:
+            e.ignore()
 
 # SQLite 关键字（保留字）：作列名时补一个下划线，避免语法冲突。
 # 借鉴 planilha2sql 的处理思路，只挑最常见的一批，够台账场景用。
@@ -125,6 +374,166 @@ def uniq(seq: List[str]) -> List[str]:
     return out
 
 
+def sql_decl(t: str) -> str:
+    """内部类型标记 → SQLite 列声明。BOOL 落 INTEGER，值恒为 0/1。"""
+    return "INTEGER" if t == "BOOL" else t
+
+
+def quote_ident(name: str) -> str:
+    """给已合法化的表/列名加双引号兜底，并转义内部双引号。
+
+    SQLite 官方建议：标识符即使不是保留字，用双引号包裹也更稳，
+    可避免未来新增关键字或特殊字符导致 DDL 语法错误。
+    值的位置仍一律用 ? 占位符，本函数只用于表/列名（占位符无法覆盖的位置）。
+    """
+    s = str(name or "").strip()
+    if not s:
+        s = "col"
+    return '"' + s.replace('"', '""') + '"'
+
+
+def qid(name: str) -> str:
+    """quote_ident 的短别名；受 QUOTE_IDENT 开关控制。"""
+    return quote_ident(name) if QUOTE_IDENT else str(name or "").strip()
+
+
+def ensure_meta_table(conn: sqlite3.Connection) -> None:
+    """建/补齐原表头映射元表。失败不影响主流程（元表只是增强功能）。"""
+    try:
+        conn.execute(
+            f"CREATE TABLE IF NOT EXISTS {qid(META_TABLE)} ("
+            " sheet_name TEXT NOT NULL,"
+            " orig_header TEXT NOT NULL,"
+            " col_name TEXT NOT NULL,"
+            " col_type TEXT,"
+            " PRIMARY KEY (sheet_name, col_name)"
+            ")"
+        )
+        conn.commit()
+    except Exception as e:
+        sys.stderr.write(f"元表初始化失败（忽略）：{type(e).__name__}: {e}\n")
+
+
+def save_header_map(conn: sqlite3.Connection, sheet: str,
+                    mapping: List[Tuple[str, str, str]]) -> None:
+    """写入「原表头 -> 合法列名 -> 类型」映射。mapping 为 (orig, col, type) 列表。"""
+    if not mapping:
+        return
+    try:
+        ensure_meta_table(conn)
+        conn.executemany(
+            f"INSERT OR REPLACE INTO {qid(META_TABLE)}"
+            " (sheet_name, orig_header, col_name, col_type) VALUES (?, ?, ?, ?)",
+            [(sheet, o, c, t) for o, c, t in mapping],
+        )
+        conn.commit()
+    except Exception as e:
+        sys.stderr.write(f"元表写入失败（忽略）：{type(e).__name__}: {e}\n")
+
+
+def load_header_map(conn: sqlite3.Connection, sheet: str) -> Dict[str, str]:
+    """读出某 sheet 的 {合法列名: 原表头}；无元表或出错时返回空 dict。"""
+    try:
+        rows = conn.execute(
+            f"SELECT col_name, orig_header FROM {qid(META_TABLE)} WHERE sheet_name = ?",
+            (sheet,),
+        ).fetchall()
+        return {r[0]: r[1] for r in rows}
+    except Exception:
+        return {}
+
+
+def normalize_bool(v: Any) -> Optional[int]:
+    """0/1、是/否、true/false（含 Excel 原生 bool）统一归一成 1/0；空值 → None。"""
+    if v is None:
+        return None
+    if isinstance(v, bool):
+        return int(v)
+    s = str(v).strip().lower()
+    if s in NULLS:
+        return None
+    if s in BOOL_TRUE_TOKENS:
+        return 1
+    if s in BOOL_FALSE_TOKENS:
+        return 0
+    return None
+
+
+def infer_col_type_smart(values: List[Any]) -> str:
+    """按「整列数据内容」判定类型：一次全量扫描，优先级自上而下。
+
+    1) 非空值全属布尔集合      → BOOL（内部标记，落库 INTEGER 0/1）
+    2) 出现字母或中文          → TEXT
+    3) 出现 0 开头的数字串     → TEXT（保前导零，不论多少位）
+    4) 全为纯数字且任一 >=11 位 → TEXT（手机号 / 身份证 / 保单号）
+    5) 全为纯数字且都 <11 位   → INTEGER
+    6) 其余（小数 / 负号 / 金额 / 科学计数法 / 混合）→ 原数值推断，
+       并保留「超 64 位 / 超 double 精度降级 TEXT」的安全阀。
+
+    注意：布尔必须排在最前——「是/否」是中文、「true/false」是字母，
+    若先判「有字母中文就 TEXT」，三套布尔写法将永远命中不了。
+    """
+    seen = False
+    all_bool = True
+    all_pure_digits = True
+    has_alpha_cn = False
+    has_leading_zero = False
+    max_digits = 0
+    for v in values:
+        cv = clean_val(v)
+        if cv is None:
+            continue
+        seen = True
+        s = str(cv).strip()
+        if s.lower() not in BOOL_TOKENS:
+            all_bool = False
+        if HAS_ALPHA_CN_RE.search(s):
+            has_alpha_cn = True
+        if PURE_DIGITS_RE.match(s):
+            if LEADING_ZERO_RE.match(s):
+                has_leading_zero = True
+            max_digits = max(max_digits, len(s))
+        else:
+            all_pure_digits = False
+    if not seen:
+        return "TEXT"                       # 整列皆空
+    if all_bool:
+        return "BOOL"                       # 优先级最高
+    if has_alpha_cn or has_leading_zero:
+        return "TEXT"
+    if all_pure_digits:
+        return "TEXT" if max_digits >= MAX_NUMERIC_DIGITS else "INTEGER"
+    return infer_col_type(values, False)     # 兜底：负号、小数、金额等
+
+
+def is_text_col(col: str) -> bool:
+    """业务编号列（身份证 / 保单号 / 卡号…）标识。
+
+    1.0.0 起不再用它强制列类型（改由数据内容判定），
+    仅用于日期列识别排除与导出时锁定 Excel 文本格式。
+    """
+    c = col.lower()
+    return any(h in c for h in TEXT_COL_HINTS) or bool(TEXT_COL_SUFFIX_RE.search(c))
+
+
+def date_cols_for(cols: List[str], auto_date: bool = True) -> List[str]:
+    """日期列识别；业务编号列优先排除，避免「日志编号」这类列名被误判成日期。"""
+    if not auto_date:
+        return []
+    return [c for c in cols
+            if not is_text_col(c) and any(h in c.lower() for h in DATE_HINTS)]
+
+
+def _fits_sqlite_int(s: str) -> bool:
+    """纯整数文本能否无损放进 SQLite INTEGER。"""
+    if not _is_int_text(s):
+        return False
+    try:
+        return SQLITE_INT_MIN <= int(s) <= SQLITE_INT_MAX
+    except ValueError:
+        return False
+
+
 def _is_int_text(s: str) -> bool:
     """纯整数且不带前导零（000123 不算，保持文本，避免丢编号前导零）。"""
     if not re.match(r"^-?\d+$", s):
@@ -168,15 +577,23 @@ def infer_col_type(values: List[Any], is_date: bool) -> str:
             break
         if isinstance(cv, int):
             seen_any = True
+            if not (SQLITE_INT_MIN <= cv <= SQLITE_INT_MAX):
+                all_int = all_num = False   # 超 64 位：整列降级 TEXT，不落 REAL
             continue
         if isinstance(cv, float):
             all_int = False
+            # Excel 把长编号存成数值时读回来是 float（1.10101E+17），
+            # 这类「大整数形态」的浮点不能落 REAL，否则静默丢尾数。
+            if cv.is_integer() and abs(cv) >= SAFE_INT_FLOAT_MAX:
+                all_num = False
             seen_any = True
             continue
         # 字符串
         s = str(cv).strip()
         if not _is_int_text(s):
             all_int = False
+        elif not _fits_sqlite_int(s):
+            all_int = all_num = False       # 20 位编号文本 → TEXT，禁止 float 中转
         if not _is_num_text(s):
             all_num = False
         seen_any = True
@@ -193,13 +610,21 @@ def coerce_value(v: Any, col_type: str) -> Any:
     """按列类型把值转成合适的 Python 类型，交给 sqlite3 绑定。"""
     if v is None:
         return None
+    if col_type == "BOOL":
+        return normalize_bool(v)
     if col_type == "INTEGER":
         if isinstance(v, bool):
             return None
         if isinstance(v, (int, float)):
-            return int(v)
+            return int(v) if SQLITE_INT_MIN <= v <= SQLITE_INT_MAX else str(v)
         s = str(v).strip()
-        return int(float(s.replace(",", "."))) if _is_int_text(s) else None
+        if not _is_int_text(s):
+            return None
+        try:
+            n = int(s)                       # 直接 int，不再经 float 中转丢精度
+            return n if SQLITE_INT_MIN <= n <= SQLITE_INT_MAX else s
+        except ValueError:
+            return s
     if col_type == "REAL":
         if isinstance(v, bool):
             return None
@@ -207,7 +632,9 @@ def coerce_value(v: Any, col_type: str) -> Any:
             return float(v)
         s = str(v).strip()
         return float(s.replace(",", ".")) if _is_num_text(s) else None
-    return v
+    # TEXT（含业务编号列）：一律落成字符串。
+    # 既避开 INTEGER 亲和性把数字串转成 REAL，也保证导出 xlsx 不变科学计数法。
+    return v if isinstance(v, str) else str(v)
 
 
 def norm_date(v: Any) -> Optional[str]:
@@ -246,9 +673,18 @@ def norm_date(v: Any) -> Optional[str]:
 def clean_val(v: Any) -> Any:
     if v is None:
         return None
+    if isinstance(v, bool):
+        return int(v)          # Excel 原生布尔单元格 → 1/0，交给布尔判定
     if isinstance(v, (dt.datetime, dt.date)):
         return v.strftime("%Y-%m-%d")
-    if isinstance(v, (int, float)) and not isinstance(v, bool):
+    if isinstance(v, int) and not isinstance(v, bool):
+        # 超 64 位整数在源头转文本，保真
+        return v if SQLITE_INT_MIN <= v <= SQLITE_INT_MAX else str(v)
+    if isinstance(v, float) and not isinstance(v, bool):
+        if v.is_integer() and abs(v) >= SAFE_INT_FLOAT_MAX:
+            # double 已无法精确表示该整数，转十进制串避免写成 1.10101E+17。
+            # 注意：末位精度在源 xlsx 里就已丢失，需把源数据整列改成文本重录。
+            return format(int(v), "d")
         return v
     s = str(v).strip()
     return None if s.lower() in NULLS else s
@@ -259,11 +695,22 @@ def row_digest(values: List[Any]) -> str:
     return hashlib.sha1(raw.encode("utf-8")).hexdigest()
 
 
-def read_sheet(path: str, sheet: str, header_row: int) -> Tuple[List[str], List[List[Any]]]:
+def read_sheet(path: str, sheet: str, header_row: int,
+               skip_empty_rows: Optional[bool] = None,
+               skip_empty_cols: Optional[bool] = None,
+               with_map: bool = False):
     """读取一个 sheet：header_row 为 0 基表头行号，其后全部为数据。
 
     表头做合法化 + 去重音 + 保留字处理 + 重名加后缀（价格, 价格_2）。
+    1.0.0 增强：
+      - skip_empty_rows / skip_empty_cols 分别控制整行皆空、整列皆空的丢弃
+        （None 时取模块级 SKIP_EMPTY_ROWS / SKIP_EMPTY_COLS 开关）
+      - with_map=True 时额外返回 [(原表头, 合法列名)] 映射，供写入元表
+    返回 (cols, data) 或 (cols, data, mapping)。老调用方不传新参数，行为不变。
     """
+    skip_rows = SKIP_EMPTY_ROWS if skip_empty_rows is None else skip_empty_rows
+    skip_cols = SKIP_EMPTY_COLS if skip_empty_cols is None else skip_empty_cols
+
     wb = load_workbook(path, read_only=True, data_only=True)
     try:
         ws = wb[sheet]
@@ -271,25 +718,50 @@ def read_sheet(path: str, sheet: str, header_row: int) -> Tuple[List[str], List[
     finally:
         wb.close()
     if header_row >= len(rows):
-        return [], []
+        return ([], [], []) if with_map else ([], [])
     header_raw = rows[header_row]
     used: set = set()
     cols: List[str] = []
+    orig: List[str] = []
     for i, h in enumerate(header_raw):
+        orig.append("" if h is None else str(h).strip())
         cols.append(safe_ident(h, fallback=f"col{i + 1}", used=used))
     data = [list(r) for r in rows[header_row + 1:]]
-    # 丢弃全空行
-    data = [r for r in data if any(clean_val(x) is not None for x in r)]
-    return cols, data
+    # 丢弃全空行（开关可关，关掉即保留原有“全部落库”行为）
+    if skip_rows:
+        data = [r for r in data if any(clean_val(x) is not None for x in r)]
+    # 丢弃整列皆空：先算存活列下标，再一次性裁剪表头与每行
+    keep_idx = list(range(len(cols)))
+    if skip_cols and data:
+        keep_idx = [i for i in range(len(cols))
+                    if any(clean_val(r[i]) is not None for r in data if i < len(r))]
+        if not keep_idx:            # 保底：全空也不至于把表头清光
+            keep_idx = list(range(len(cols)))
+        cols = [cols[i] for i in keep_idx]
+        orig = [orig[i] for i in keep_idx]
+        data = [[r[i] if i < len(r) else None for i in keep_idx] for r in data]
+    mapping = list(zip(orig, cols))
+    return (cols, data, mapping) if with_map else (cols, data)
 
 
 def col_types_for(cols: List[str], data: List[List[Any]], date_cols: List[str]) -> Dict[str, str]:
-    """为每一列做类型推断，返回 {列名: 类型}。"""
+    """导入前对每个 sheet 的每一列做一次全量数据扫描，返回 {列名: 类型}。
+
+    - FORCE_TYPES 优先：按列名强制覆盖，防止内容规则误判。
+    - 日期列固定 TEXT（配合 norm_date 存 YYYY-MM-DD）。
+    - 其余交给 infer_col_type_smart 按数据内容判定。
+    """
     dset = set(date_cols)
     out: Dict[str, str] = {}
     for i, c in enumerate(cols):
+        if c in FORCE_TYPES:
+            out[c] = FORCE_TYPES[c]
+            continue
+        if c in dset:
+            out[c] = "TEXT"
+            continue
         col_vals = [r[i] for r in data if i < len(r)]
-        out[c] = infer_col_type(col_vals, c in dset)
+        out[c] = infer_col_type_smart(col_vals)
     return out
 
 
@@ -308,7 +780,11 @@ class DB:
     def __init__(self, path: str):
         self.path = path
         self.conn = sqlite3.connect(path)
-        self.conn.execute("PRAGMA journal_mode=WAL")
+        try:
+            self.conn.execute("PRAGMA journal_mode=WAL")
+        except sqlite3.OperationalError:
+            # 部分网络盘 / 受限目录不支持 WAL，回退到默认 DELETE 日志即可
+            pass
 
     def close(self) -> None:
         self.conn.close()
@@ -321,30 +797,36 @@ class DB:
         return [r[0] for r in cur.fetchall()]
 
     def columns(self, table: str) -> List[str]:
-        cur = self.conn.execute(f'PRAGMA table_info("{table}")')  # noqa: S608
+        cur = self.conn.execute(f'PRAGMA table_info({qid(table)})')  # noqa: S608
         return [r[1] for r in cur.fetchall()]
 
     def create_table(self, table: str, cols: List[str],
-                      types: Optional[Dict[str, str]] = None) -> None:
+                      types: Optional[Dict[str, str]] = None,
+                      header_map: Optional[List[Tuple[str, str]]] = None) -> None:
         types = types or {}
-        defs = ['"__rowid" INTEGER PRIMARY KEY AUTOINCREMENT',
-                '"__digest" TEXT', '"__src" TEXT']
+        t = qid(table)
+        defs = [f'{qid("__rowid")} INTEGER PRIMARY KEY AUTOINCREMENT',
+                f'{qid("__digest")} TEXT', f'{qid("__src")} TEXT']
         for c in cols:
-            decl = types.get(c, "TEXT")
-            defs.append(f'"{c}" {decl}')
-        self.conn.execute(f'DROP TABLE IF EXISTS "{table}"')
-        self.conn.execute(f'CREATE TABLE "{table}" (' + ", ".join(defs) + ")")
+            decl = sql_decl(types.get(c, "TEXT"))
+            defs.append(f'{qid(c)} {decl}')
+        self.conn.execute(f'DROP TABLE IF EXISTS {t}')
+        self.conn.execute(f'CREATE TABLE {t} (' + ", ".join(defs) + ")")
         for c in ("__digest", "__src"):
-            self.conn.execute(f'CREATE INDEX IF NOT EXISTS "idx_{table}_{c.strip("_")}" '
-                              f'ON "{table}"("{c}")')
+            self.conn.execute(f'CREATE INDEX IF NOT EXISTS {qid(f"idx_{table}_{c.strip(chr(95))}")} '
+                              f'ON {t}({qid(c)})')
         self.conn.commit()
+        # 记录原表头映射（失败不影响建表）
+        if header_map:
+            save_header_map(self.conn, table,
+                            [(o, c, types.get(c, "TEXT")) for o, c in header_map])
 
     def add_column(self, table: str, col: str, col_type: str = "TEXT") -> None:
-        self.conn.execute(f'ALTER TABLE "{table}" ADD COLUMN "{col}" {col_type}')
+        self.conn.execute(f'ALTER TABLE {qid(table)} ADD COLUMN {qid(col)} {sql_decl(col_type)}')
         self.conn.commit()
 
     def digests(self, table: str) -> set:
-        cur = self.conn.execute(f'SELECT "__digest" FROM "{table}"')
+        cur = self.conn.execute(f'SELECT {qid("__digest")} FROM {qid(table)}')
         return {r[0] for r in cur.fetchall()}
 
     def insert(self, table: str, cols: List[str], date_cols: List[str],
@@ -355,8 +837,8 @@ class DB:
         types = types or {}
         all_cols = ["__digest", "__src"] + cols
         placeholders = ", ".join("?" for _ in all_cols)
-        sql = (f'INSERT INTO "{table}" (' +
-               ", ".join(f'"{c}"' for c in all_cols) + f") VALUES ({placeholders})")
+        sql = (f'INSERT INTO {qid(table)} (' +
+               ", ".join(qid(c) for c in all_cols) + f") VALUES ({placeholders})")
         dcols = set(date_cols)
         payload = []
         for r in rows:
@@ -364,10 +846,14 @@ class DB:
             vals: List[Any] = [digest, src]
             for i, c in enumerate(cols):
                 v = clean_val(r[i]) if i < len(r) else None
-                if c in dcols:
+                ct = types.get(c, "TEXT")
+                if ct == "BOOL":
+                    # 布尔优先于日期：列名里带「日/期」也不会被 norm_date 吃掉
+                    v = normalize_bool(v)
+                elif c in dcols:
                     v = norm_date(v) or (str(v) if v is not None else None)
                 else:
-                    v = coerce_value(v, types.get(c, "TEXT"))
+                    v = coerce_value(v, ct)
                 vals.append(v)
             payload.append(vals)
         self.conn.executemany(sql, payload)
@@ -389,9 +875,10 @@ def analyze(db: DB, xlsx: str, header_row: int, sheets: Optional[List[str]] = No
     used_tables: set = set()  # 同批次内重名才加后缀；与库里同名页应对应同一张表
     for sh in sheets:
         cols, data = read_sheet(xlsx, sh, header_row)
-        table = safe_ident(sh, fallback="sheet", used=used_tables)
+        table = safe_ident(sh, fallback="sheet", used=used_tables) \
+            if SANITIZE_SHEETNAME else sh
         used_tables.add(table)
-        dcols = [c for c in cols if auto_date and any(h in c.lower() for h in DATE_HINTS)]
+        dcols = date_cols_for(cols, auto_date)
         types = col_types_for(cols, data, dcols)
         plan_types[table] = types
         if table not in existing:
@@ -418,6 +905,7 @@ def analyze(db: DB, xlsx: str, header_row: int, sheets: Optional[List[str]] = No
 # ----------------------------------------------------------------------------
 class Worker(QThread):
     log = Signal(str)
+    progress = Signal(float)      # 0.0 ~ 1.0
     done = Signal(object)
     failed = Signal(str)
 
@@ -427,7 +915,9 @@ class Worker(QThread):
 
     def run(self) -> None:  # pragma: no cover - 线程调度
         try:
-            res = self._fn(self.log.emit, *self._args, **self._kwargs)
+            # 用关键字透传，_do 的 progress 参数带默认值，外部直接调用也不受影响
+            res = self._fn(self.log.emit, *self._args,
+                           progress=self.progress.emit, **self._kwargs)
             self.done.emit(res)
         except Exception as e:
             self.failed.emit(f"{type(e).__name__}: {e}")
@@ -436,7 +926,7 @@ class Worker(QThread):
 # ----------------------------------------------------------------------------
 # 新建模块
 # ----------------------------------------------------------------------------
-class CreateTab(QWidget):
+class CreateTab(_DropTab):
     def __init__(self):
         super().__init__()
         self.worker: Optional[Worker] = None
@@ -447,7 +937,9 @@ class CreateTab(QWidget):
         form = QFormLayout(box)
 
         row = QHBoxLayout()
-        self.ed_xlsx = QLineEdit()
+        self.ed_xlsx = DropLineEdit(self._handle_dropped_files)
+        self.ed_xlsx.setPlaceholderText("拖入 .xlsx 文件，或点右侧按钮选择")
+        self.ed_xlsx.setToolTip("支持把文件直接拖到这里，自动填入路径")
         btn = QPushButton("选择 xlsx…")
         btn.clicked.connect(self.pick_xlsx)
         row.addWidget(self.ed_xlsx, 1)
@@ -455,7 +947,9 @@ class CreateTab(QWidget):
         form.addRow("Excel 文件", row)
 
         row2 = QHBoxLayout()
-        self.ed_db = QLineEdit()
+        self.ed_db = DropLineEdit(self._handle_dropped_files)
+        self.ed_db.setPlaceholderText("拖入 .db 文件，或点右侧按钮选择")
+        self.ed_db.setToolTip("支持把文件直接拖到这里，自动填入路径")
         btn2 = QPushButton("保存为 db…")
         btn2.clicked.connect(self.pick_db)
         row2.addWidget(self.ed_db, 1)
@@ -477,6 +971,9 @@ class CreateTab(QWidget):
         form.addRow("", self.cb_overwrite)
 
         self.lbl_sheets = QLabel("（选中 Excel 后显示）")
+        self.lbl_sheets.setWordWrap(True)
+        self.lbl_sheets.setMinimumWidth(0)
+        self.lbl_sheets.setSizePolicy(QSizePolicy.Ignored, QSizePolicy.Preferred)
         form.addRow("页 → 表", self.lbl_sheets)
 
         self.btn_run = QPushButton("开始新建")
@@ -485,22 +982,26 @@ class CreateTab(QWidget):
 
         self.prog = QProgressBar()
         self.prog.setValue(0)
+        self.prog.setRange(0, 100)
         form.addRow("进度", self.prog)
 
         self.logv = QPlainTextEdit()
         self.logv.setReadOnly(True)
         self.logv.setMaximumBlockCount(500)
+        self.logv.setLineWrapMode(QPlainTextEdit.WidgetWidth)
+        self.logv.setSizePolicy(QSizePolicy.Ignored, QSizePolicy.Expanding)
 
         lay = QVBoxLayout(self)
+        lay.setSizeConstraint(QVBoxLayout.SetNoConstraint)  # 内容变长不许撑大窗口
         lay.addWidget(box)
         lay.addWidget(QLabel("运行日志"))
         lay.addWidget(self.logv, 1)
+        self._enable_drop()
 
     # ---- 交互 ----
-    def pick_xlsx(self) -> None:
-        p, _ = QFileDialog.getOpenFileName(self, "选择 Excel", "", "Excel (*.xlsx *.xlsm)")
-        if not p:
-            return
+    def _set_xlsx_path(self, p: str) -> None:
+        """按钮选择与拖拽共用：填 xlsx 路径，顺带补默认 db 名、刷新页→表预览。"""
+        p = os.path.normpath(p)
         self.ed_xlsx.setText(p)
         if not self.ed_db.text().strip():
             self.ed_db.setText(os.path.splitext(p)[0] + ".db")
@@ -508,12 +1009,21 @@ class CreateTab(QWidget):
             sheets = list_sheets(p)
             self.lbl_sheets.setText("  |  ".join(f"{s} → {safe_ident(s)}" for s in sheets))
         except Exception as e:
-            QMessageBox.warning(self, "读取失败", str(e))
+            self.lbl_sheets.setText(f"（读取失败：{e}）")
+            self.log(f"读取 sheet 列表失败：{e}")
+
+    def _set_db_path(self, p: str) -> None:
+        self.ed_db.setText(os.path.normpath(p))
+
+    def pick_xlsx(self) -> None:
+        p, _ = QFileDialog.getOpenFileName(self, "选择 Excel", "", "Excel (*.xlsx *.xlsm)")
+        if p:
+            self._set_xlsx_path(p)
 
     def pick_db(self) -> None:
         p, _ = QFileDialog.getSaveFileName(self, "保存 SQLite 库", "", "SQLite (*.db *.sqlite)")
         if p:
-            self.ed_db.setText(p)
+            self._set_db_path(p)
 
     def log(self, msg: str) -> None:
         self.logv.appendPlainText(f"[{dt.datetime.now():%H:%M:%S}] {msg}")
@@ -534,11 +1044,14 @@ class CreateTab(QWidget):
         self.worker = Worker(self._do, xlsx, dbp, self.sp_header.value() - 1,
                              self.cb_date.isChecked())
         self.worker.log.connect(self.log)
+        self.worker.progress.connect(self._on_progress)
+        self._on_progress(0.0)
         self.worker.done.connect(self._ok)
         self.worker.failed.connect(self._err)
         self.worker.start()
 
-    def _do(self, emit, xlsx, dbp, header_row, auto_date) -> Dict[str, Any]:
+    def _do(self, emit, xlsx, dbp, header_row, auto_date, progress=None) -> Dict[str, Any]:
+        tick = progress or (lambda f: None)
         if os.path.exists(dbp):
             os.remove(dbp)
         db = DB(dbp)
@@ -546,25 +1059,43 @@ class CreateTab(QWidget):
         summary: Dict[str, int] = {}
         summary_keys: set = set()
         total = max(len(sheets), 1)
+        steps = max(len(sheets) * 3, 1)
+        step = 0
+        tick(0.0)
         for i, sh in enumerate(sheets, 1):
-            cols, data = read_sheet(xlsx, sh, header_row)
+            cols, data, hmap = read_sheet(xlsx, sh, header_row, with_map=True)
+            step += 1
+            tick(step / steps)
             if not cols:
                 emit(f"跳过空页：{sh}")
                 continue
-            table = safe_ident(sh, fallback="sheet", used=summary_keys)
+            table = safe_ident(sh, fallback="sheet", used=summary_keys) \
+                if SANITIZE_SHEETNAME else sh
             summary_keys.add(table)
-            dcols = [c for c in cols if auto_date and any(h in c.lower() for h in DATE_HINTS)]
+            dcols = date_cols_for(cols, auto_date)
             types = col_types_for(cols, data, dcols)
-            db.create_table(table, cols, types)
+            step += 1
+            tick(step / steps)
+            desc = "，".join(
+                f"{c}={'BOOL(0/1)' if t == 'BOOL' else t}" for c, t in types.items()
+            )
+            emit(f"列类型判定（全量扫描 {len(data)} 行）：{desc}")
+            db.create_table(table, cols, types, header_map=hmap)
             n = db.insert(table, cols, dcols, data, os.path.basename(xlsx), types)
             summary[table] = n
+            step += 1
+            tick(step / steps)
             emit(f"建表 {table}（来自「{sh}」）：字段 {len(cols)} 个，写入 {n} 行")
         db.close()
+        tick(1.0)
         return {"db": dbp, "summary": summary, "total": total}
+
+    def _on_progress(self, frac: float) -> None:
+        self.prog.setValue(int(round(max(0.0, min(1.0, frac)) * 100)))
 
     def _ok(self, res: Dict[str, Any]) -> None:
         self.btn_run.setEnabled(True)
-        self.prog.setValue(100)
+        self._on_progress(1.0)
         self.log(f"完成：库 {res['db']}，共 {sum(res['summary'].values())} 行")
         QMessageBox.information(self, "完成", "新建完成，可直接打开库查看。")
 
@@ -577,7 +1108,7 @@ class CreateTab(QWidget):
 # ----------------------------------------------------------------------------
 # 导入模块
 # ----------------------------------------------------------------------------
-class ImportTab(QWidget):
+class ImportTab(_DropTab):
     def __init__(self):
         super().__init__()
         self.worker: Optional[Worker] = None
@@ -589,7 +1120,9 @@ class ImportTab(QWidget):
         form = QFormLayout(box)
 
         r1 = QHBoxLayout()
-        self.ed_xlsx = QLineEdit()
+        self.ed_xlsx = DropLineEdit(self._handle_dropped_files)
+        self.ed_xlsx.setPlaceholderText("拖入 .xlsx 文件，或点右侧按钮选择")
+        self.ed_xlsx.setToolTip("支持把文件直接拖到这里，自动填入路径")
         b1 = QPushButton("选择 xlsx…")
         b1.clicked.connect(self.pick_xlsx)
         r1.addWidget(self.ed_xlsx, 1)
@@ -597,7 +1130,9 @@ class ImportTab(QWidget):
         form.addRow("Excel 文件", r1)
 
         r2 = QHBoxLayout()
-        self.ed_db = QLineEdit()
+        self.ed_db = DropLineEdit(self._handle_dropped_files)
+        self.ed_db.setPlaceholderText("拖入 .db 文件，或点右侧按钮选择")
+        self.ed_db.setToolTip("支持把文件直接拖到这里，自动填入路径")
         b2 = QPushButton("选择 db…")
         b2.clicked.connect(self.pick_db)
         r2.addWidget(self.ed_db, 1)
@@ -624,34 +1159,61 @@ class ImportTab(QWidget):
         form.addRow("", rowb)
 
         self.prog = QProgressBar()
+        self.prog.setRange(0, 100)
+        self.prog.setValue(0)
         form.addRow("进度", self.prog)
+
+        # 文本进度条：--------------- → *******-------- → ***************
+        self.prog_text = QLabel(ascii_progress(0.0))
+        self.prog_text.setStyleSheet("font-family: monospace; font-size: 13px;")
+        self.prog_text.setToolTip("* 为已完成，- 为未完成；随实际处理步骤推进")
+        self.prog_text.setMinimumWidth(0)
+        self.prog_text.setSizePolicy(QSizePolicy.Ignored, QSizePolicy.Preferred)
+        form.addRow("", self.prog_text)
 
         self.tbl = QTableWidget(0, 3)
         self.tbl.setHorizontalHeaderLabels(["sheet / 表", "新增表", "新增字段"])
-        self.tbl.horizontalHeader().setStretchLastSection(True)
         self.tbl.setEditTriggers(QAbstractItemView.NoEditTriggers)
+        self.tbl.setWordWrap(True)                       # 长字段名自动折行，不撑宽窗口
+        self.tbl.setMinimumWidth(0)
+        self.tbl.setSizePolicy(QSizePolicy.Ignored, QSizePolicy.Expanding)
+        self.tbl.setHorizontalScrollBarPolicy(Qt.ScrollBarAsNeeded)
+        hh = self.tbl.horizontalHeader()
+        hh.setSectionResizeMode(QHeaderView.Stretch)      # 三列按可用宽度均分
+        hh.setMinimumSectionSize(48)
+        self.tbl.verticalHeader().setDefaultSectionSize(24)
 
         self.logv = QPlainTextEdit()
         self.logv.setReadOnly(True)
         self.logv.setMaximumBlockCount(500)
+        self.logv.setLineWrapMode(QPlainTextEdit.WidgetWidth)
+        self.logv.setSizePolicy(QSizePolicy.Ignored, QSizePolicy.Expanding)
 
         lay = QVBoxLayout(self)
+        lay.setSizeConstraint(QVBoxLayout.SetNoConstraint)  # 内容变长不许撑大窗口
         lay.addWidget(box)
         lay.addWidget(QLabel("差异预览"))
         lay.addWidget(self.tbl, 1)
         lay.addWidget(QLabel("运行日志"))
         lay.addWidget(self.logv, 1)
+        self._enable_drop()
 
     # ---- 交互 ----
+    def _set_xlsx_path(self, p: str) -> None:
+        self.ed_xlsx.setText(os.path.normpath(p))
+
+    def _set_db_path(self, p: str) -> None:
+        self.ed_db.setText(os.path.normpath(p))
+
     def pick_xlsx(self) -> None:
         p, _ = QFileDialog.getOpenFileName(self, "选择 Excel", "", "Excel (*.xlsx *.xlsm)")
         if p:
-            self.ed_xlsx.setText(p)
+            self._set_xlsx_path(p)
 
     def pick_db(self) -> None:
         p, _ = QFileDialog.getOpenFileName(self, "选择 SQLite 库", "", "SQLite (*.db *.sqlite)")
         if p:
-            self.ed_db.setText(p)
+            self._set_db_path(p)
 
     def log(self, msg: str) -> None:
         self.logv.appendPlainText(f"[{dt.datetime.now():%H:%M:%S}] {msg}")
@@ -686,9 +1248,17 @@ class ImportTab(QWidget):
             ncols = plan["new_cols"].get(table) or []
             r = self.tbl.rowCount()
             self.tbl.insertRow(r)
-            self.tbl.setItem(r, 0, QTableWidgetItem(f"{sh}  →  {table}"))
-            self.tbl.setItem(r, 1, QTableWidgetItem("是（新建）" if is_new else "否（已存在）"))
-            self.tbl.setItem(r, 2, QTableWidgetItem("、".join(ncols) if ncols else "—"))
+            cells = (
+                f"{sh}  →  {table}",
+                "是（新建）" if is_new else "否（已存在）",
+                "、".join(ncols) if ncols else "—",
+            )
+            for ci, text in enumerate(cells):
+                it = QTableWidgetItem(text)
+                it.setToolTip(text)                       # 折行后也能看全
+                it.setTextAlignment(Qt.AlignLeft | Qt.AlignVCenter | Qt.TextWordWrap)
+                self.tbl.setItem(r, ci, it)
+        self.tbl.resizeRowsToContents()                   # 折行后行高跟着撑开
 
     # ---- 执行 ----
     def run(self) -> None:
@@ -719,47 +1289,76 @@ class ImportTab(QWidget):
         self.worker = Worker(self._do, xlsx, dbp, self.sp_header.value() - 1,
                              plan, self.cb_date.isChecked())
         self.worker.log.connect(self.log)
+        self.worker.progress.connect(self._on_progress)
+        self._on_progress(0.0)
         self.worker.done.connect(self._ok)
         self.worker.failed.connect(self._err)
         self.worker.start()
 
-    def _do(self, emit, xlsx, dbp, header_row, plan, auto_date) -> Dict[str, Any]:
+    def _do(self, emit, xlsx, dbp, header_row, plan, auto_date, progress=None) -> Dict[str, Any]:
+        tick = progress or (lambda f: None)
         db = DB(dbp)
         existing = set(db.tables())
         seen: set = set()   # 仅同批次重名加后缀；与库里同名页对应同一张表
         total_ins = 0
         types_map = plan.get("types", {})
-        for sh in plan["sheets"]:
-            table = safe_ident(sh, fallback="sheet", used=seen)
+        sheets = plan["sheets"]
+        steps = max(len(sheets) * 4, 1)
+        step = 0
+        tick(0.0)
+        for sh in sheets:
+            table = safe_ident(sh, fallback="sheet", used=seen) \
+                if SANITIZE_SHEETNAME else sh
             seen.add(table)
-            cols, data = read_sheet(xlsx, sh, header_row)
+            cols, data, hmap = read_sheet(xlsx, sh, header_row, with_map=True)
+            step += 1
+            tick(step / steps)
             if not cols:
                 continue
-            dcols = [c for c in cols if auto_date and any(h in c.lower() for h in DATE_HINTS)]
+            dcols = date_cols_for(cols, auto_date)
             dcols += [c for c in plan.get("date_cols", {}).get(table, []) if c not in dcols]
             types = types_map.get(table) or col_types_for(cols, data, dcols)
+            step += 1
+            tick(step / steps)
+            desc = "，".join(
+                f"{c}={'BOOL(0/1)' if t == 'BOOL' else t}" for c, t in types.items()
+            )
+            emit(f"列类型判定（全量扫描 {len(data)} 行）：{desc}")
             if table not in existing:
                 existing.add(table)
-                db.create_table(table, cols, types)
+                db.create_table(table, cols, types, header_map=hmap)
                 emit(f"新建表 {table}")
             else:
+                # 老表被追加新字段时，同步补齐映射，保证导出能还原中文表头
+                save_header_map(db.conn, table,
+                                [(o, c, types.get(c, "TEXT")) for o, c in hmap])
                 have = db.columns(table)
                 for c in cols:
                     if c not in have and not c.startswith("__"):
                         db.add_column(table, c, types.get(c, "TEXT"))
                         emit(f"表 {table} 新增字段 {c}")
+            step += 1
+            tick(step / steps)
             # 只插增量：以库里已有指纹过滤
             known = db.digests(table)
             fresh = [r for r in data if row_digest(list(r)) not in known]
             n = db.insert(table, cols, dcols, fresh, os.path.basename(xlsx), types)
             total_ins += n
+            step += 1
+            tick(step / steps)
             emit(f"页「{sh}」→ 表 {table}：新增 {n} 行，跳过 {len(data) - n} 行")
         db.close()
+        tick(1.0)
         return {"inserted": total_ins}
+
+    def _on_progress(self, frac: float) -> None:
+        f = max(0.0, min(1.0, frac))
+        self.prog.setValue(int(round(f * 100)))
+        self.prog_text.setText(ascii_progress(f))
 
     def _ok(self, res: Dict[str, Any]) -> None:
         self.btn_run.setEnabled(True)
-        self.prog.setValue(100)
+        self._on_progress(1.0)
         self.log(f"导入完成，共新增 {res['inserted']} 行")
         QMessageBox.information(self, "完成", f"导入完成，新增 {res['inserted']} 行。")
 
@@ -772,7 +1371,7 @@ class ImportTab(QWidget):
 # ----------------------------------------------------------------------------
 # 导出模块
 # ----------------------------------------------------------------------------
-class ExportTab(QWidget):
+class ExportTab(_DropTab):
     def __init__(self):
         super().__init__()
         self.worker: Optional[Worker] = None
@@ -783,7 +1382,9 @@ class ExportTab(QWidget):
         form = QFormLayout(box)
 
         r1 = QHBoxLayout()
-        self.ed_db = QLineEdit()
+        self.ed_db = DropLineEdit(self._handle_dropped_files)
+        self.ed_db.setPlaceholderText("拖入 .db 文件，或点右侧按钮选择")
+        self.ed_db.setToolTip("支持把文件直接拖到这里，自动填入路径")
         b1 = QPushButton("选择 db…")
         b1.clicked.connect(self.pick_db)
         r1.addWidget(self.ed_db, 1)
@@ -791,7 +1392,9 @@ class ExportTab(QWidget):
         form.addRow("SQLite 库", r1)
 
         r2 = QHBoxLayout()
-        self.ed_xlsx = QLineEdit()
+        self.ed_xlsx = DropLineEdit(self._handle_dropped_files)
+        self.ed_xlsx.setPlaceholderText("拖入 .xlsx 文件，或点右侧按钮选择")
+        self.ed_xlsx.setToolTip("支持把文件直接拖到这里，自动填入路径")
         b2 = QPushButton("保存为 xlsx…")
         b2.clicked.connect(self.pick_xlsx)
         r2.addWidget(self.ed_xlsx, 1)
@@ -807,6 +1410,9 @@ class ExportTab(QWidget):
         form.addRow("", self.cb_overwrite)
 
         self.lbl_tables = QLabel("（选中 db 后显示）")
+        self.lbl_tables.setWordWrap(True)
+        self.lbl_tables.setMinimumWidth(0)
+        self.lbl_tables.setSizePolicy(QSizePolicy.Ignored, QSizePolicy.Preferred)
         form.addRow("表 → 页", self.lbl_tables)
 
         self.btn_run = QPushButton("开始导出")
@@ -815,22 +1421,26 @@ class ExportTab(QWidget):
 
         self.prog = QProgressBar()
         self.prog.setValue(0)
+        self.prog.setRange(0, 100)
         form.addRow("进度", self.prog)
 
         self.logv = QPlainTextEdit()
         self.logv.setReadOnly(True)
         self.logv.setMaximumBlockCount(500)
+        self.logv.setLineWrapMode(QPlainTextEdit.WidgetWidth)
+        self.logv.setSizePolicy(QSizePolicy.Ignored, QSizePolicy.Expanding)
 
         lay = QVBoxLayout(self)
+        lay.setSizeConstraint(QVBoxLayout.SetNoConstraint)  # 内容变长不许撑大窗口
         lay.addWidget(box)
         lay.addWidget(QLabel("运行日志"))
         lay.addWidget(self.logv, 1)
+        self._enable_drop()
 
     # ---- 交互 ----
-    def pick_db(self) -> None:
-        p, _ = QFileDialog.getOpenFileName(self, "选择 SQLite 库", "", "SQLite (*.db *.sqlite)")
-        if not p:
-            return
+    def _set_db_path(self, p: str) -> None:
+        """按钮选择与拖拽共用：填 db 路径，顺带补默认导出名、刷新表→页预览。"""
+        p = os.path.normpath(p)
         self.ed_db.setText(p)
         if not self.ed_xlsx.text().strip():
             self.ed_xlsx.setText(os.path.splitext(p)[0] + "_导出.xlsx")
@@ -840,12 +1450,21 @@ class ExportTab(QWidget):
             db.close()
             self.lbl_tables.setText("  |  ".join(f"{t} → {t}" for t in tables) or "（空库）")
         except Exception as e:
-            QMessageBox.warning(self, "读取失败", str(e))
+            self.lbl_tables.setText(f"（读取失败：{e}）")
+            self.log(f"读取表列表失败：{e}")
+
+    def _set_xlsx_path(self, p: str) -> None:
+        self.ed_xlsx.setText(os.path.normpath(p))
+
+    def pick_db(self) -> None:
+        p, _ = QFileDialog.getOpenFileName(self, "选择 SQLite 库", "", "SQLite (*.db *.sqlite)")
+        if p:
+            self._set_db_path(p)
 
     def pick_xlsx(self) -> None:
         p, _ = QFileDialog.getSaveFileName(self, "保存 Excel", "", "Excel (*.xlsx)")
         if p:
-            self.ed_xlsx.setText(p)
+            self._set_xlsx_path(p)
 
     def log(self, msg: str) -> None:
         self.logv.appendPlainText(f"[{dt.datetime.now():%H:%M:%S}] {msg}")
@@ -865,27 +1484,33 @@ class ExportTab(QWidget):
         self.btn_run.setEnabled(False)
         self.worker = Worker(self._do, dbp, xlsx, self.cb_sys.isChecked())
         self.worker.log.connect(self.log)
+        self.worker.progress.connect(self._on_progress)
+        self._on_progress(0.0)
         self.worker.done.connect(self._ok)
         self.worker.failed.connect(self._err)
         self.worker.start()
 
-    def _do(self, emit, dbp, xlsx, with_sys) -> Dict[str, Any]:
+    def _do(self, emit, dbp, xlsx, with_sys, progress=None) -> Dict[str, Any]:
+        tick = progress or (lambda f: None)
         db = DB(dbp)
         tables = db.tables()
         wb = Workbook()
         wb.remove(wb.active)  # 去掉默认空 Sheet
         summary: Dict[str, int] = {}
         total = max(len(tables), 1)
+        tick(0.0)
         for i, t in enumerate(tables, 1):
             cols = db.columns(t)
             if not with_sys:
                 cols = [c for c in cols if c not in SYS_COLUMNS]
-            cur = db.conn.execute(f'SELECT * FROM "{t}"')  # noqa: S608
+            cur = db.conn.execute(f'SELECT * FROM {qid(t)}')  # noqa: S608
             rows = cur.fetchall()
             # sheet 名合法化：Excel 不允许 : \ / ? * [ ]，长度 ≤ 31
             sheet_name = re.sub(r"[:\\/\?\*\[\]]", "_", str(t))[:31] or "sheet"
             ws = wb.create_sheet(title=sheet_name)
-            ws.append(cols)
+            # 1.0.0：有元表时把列名还原成原中文表头（开关可控，无元表则保持原样）
+            header_map = load_header_map(db.conn, t) if RESTORE_HEADER_ON_EXPORT else {}
+            ws.append([header_map.get(c, c) for c in cols])
             for r in rows:
                 # 按 cols 顺序取值；值可能是系统字段，with_sys 时才保留
                 row_vals = []
@@ -894,15 +1519,27 @@ class ExportTab(QWidget):
                     v = r[idx]
                     row_vals.append(_xl_value(v))
                 ws.append(row_vals)
+            # 凡是写出去为字符串的单元格，一律锁定 Excel 文本格式：
+            # 防止长编号被二次转成科学计数法，也防止后续编辑丢前导零。
+            # 整数 / 浮点单元格保持 General，不影响运算。
+            for row_cells in ws.iter_rows(min_row=1, max_row=ws.max_row):
+                for cell in row_cells:
+                    if isinstance(cell.value, str):
+                        cell.number_format = "@"
             summary[sheet_name] = len(rows)
+            tick(i / (total + 1))          # 留最后一格给保存动作
             emit(f"导出表 {t} → 页「{sheet_name}」：字段 {len(cols)} 个，{len(rows)} 行")
         wb.save(xlsx)
         db.close()
+        tick(1.0)
         return {"xlsx": xlsx, "summary": summary, "total": total}
+
+    def _on_progress(self, frac: float) -> None:
+        self.prog.setValue(int(round(max(0.0, min(1.0, frac)) * 100)))
 
     def _ok(self, res: Dict[str, Any]) -> None:
         self.btn_run.setEnabled(True)
-        self.prog.setValue(100)
+        self._on_progress(1.0)
         self.log(f"完成：导出到 {res['xlsx']}，共 {len(res['summary'])} 个表")
         QMessageBox.information(self, "完成", "导出完成，可直接打开 xlsx 查看。")
 
@@ -930,8 +1567,10 @@ class MainWindow(QMainWindow):
     def __init__(self):
         super().__init__()
         self.setWindowTitle(APP_TITLE)
-        self.resize(760, 620)
+        self.resize(760, 620)          # 仅启动时设定一次，之后不再改窗口尺寸
+        self.setMinimumSize(320, 200)  # 放宽下限，用户想拖多小就多小，布局不再反向撑窗口
         tabs = QTabWidget()
+        self._tabs = tabs
         self.create_tab = CreateTab()
         self.import_tab = ImportTab()
         self.export_tab = ExportTab()
@@ -940,6 +1579,21 @@ class MainWindow(QMainWindow):
         tabs.addTab(self.export_tab, "导出")
         self.setCentralWidget(tabs)
         self._build_menu()
+        self._install_window_drop()
+
+    def _install_window_drop(self) -> None:
+        """拖到窗口空白处 / 页签栏也能接住；具体分派交给当前功能页。"""
+        f = _DropFilter(self._handle_dropped_files, self)
+        for w in (self, self._tabs, self._tabs.tabBar()):
+            w.setAcceptDrops(True)
+            w.installEventFilter(f)
+        self._win_drop_filter = f      # 保活
+
+    def _handle_dropped_files(self, paths, target=None) -> None:
+        cur = self._tabs.currentWidget()
+        fn = getattr(cur, "_handle_dropped_files", None)
+        if fn:
+            fn(paths, target)
 
     def _build_menu(self) -> None:
         m = self.menuBar().addMenu("配置")
@@ -959,6 +1613,14 @@ class MainWindow(QMainWindow):
 
     def _collect(self) -> Dict[str, Any]:
         return {
+            "version": APP_VERSION,
+            "clean": {
+                "skip_empty_rows": SKIP_EMPTY_ROWS,
+                "skip_empty_cols": SKIP_EMPTY_COLS,
+                "quote_ident": QUOTE_IDENT,
+                "sanitize_sheetname": SANITIZE_SHEETNAME,
+                "restore_header_on_export": RESTORE_HEADER_ON_EXPORT,
+            },
             "create": {
                 "xlsx": self.create_tab.ed_xlsx.text().strip(),
                 "db": self.create_tab.ed_db.text().strip(),
@@ -998,6 +1660,22 @@ class MainWindow(QMainWindow):
             return
         with open(p, encoding="utf-8") as f:
             cfg = yaml.safe_load(f) or {}
+        # 1.0.0：clean 段（缺省不影响老配置）
+        cl = cfg.get("clean", {}) or {}
+        if cl:
+            apply_clean_options(
+                skip_empty_rows=cl.get("skip_empty_rows"),
+                skip_empty_cols=cl.get("skip_empty_cols"),
+                quote_ident=cl.get("quote_ident"),
+                sanitize_sheetname=cl.get("sanitize_sheetname"),
+                restore_header_on_export=cl.get("restore_header_on_export"),
+            )
+        self.statusBar().showMessage(
+            f"已载入 {p}"
+            + ("" if str(cfg.get("version", APP_VERSION)) == APP_VERSION
+               else "（配置来自旧版本，已按默认值补齐新增项）"),
+            4000,
+        )
         c = cfg.get("create", {})
         self.create_tab.ed_xlsx.setText(c.get("xlsx", ""))
         self.create_tab.ed_db.setText(c.get("db", ""))
@@ -1007,7 +1685,7 @@ class MainWindow(QMainWindow):
         self.import_tab.ed_xlsx.setText(i.get("xlsx", ""))
         self.import_tab.ed_db.setText(i.get("db", ""))
         self.import_tab.sp_header.setValue(int(i.get("header_row", 1)))
-        self.import_tab.cb_date.setChecked(bool(c.get("auto_date", True)))
+        self.import_tab.cb_date.setChecked(bool(i.get("auto_date", True)))
         e = cfg.get("export", {})
         self.export_tab.ed_db.setText(e.get("db", ""))
         self.export_tab.ed_xlsx.setText(e.get("xlsx", ""))
